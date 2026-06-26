@@ -1,6 +1,6 @@
 import warnings
 
-from .base import DEVELOPMENT, BaseSettings, env_prefix
+from .base import DEFAULT_ENV_PREFIX, DEVELOPMENT, BaseSettings, EnvSnapshot
 from .models import AwareDatetime, BaseModel
 
 warnings.warn(
@@ -10,4 +10,11 @@ warnings.warn(
     stacklevel=2,
 )
 
-__all__ = ["AwareDatetime", "BaseModel", "BaseSettings", "DEVELOPMENT", "env_prefix"]
+__all__ = [
+    "AwareDatetime",
+    "BaseModel",
+    "BaseSettings",
+    "DEVELOPMENT",
+    "DEFAULT_ENV_PREFIX",
+    "EnvSnapshot",
+]

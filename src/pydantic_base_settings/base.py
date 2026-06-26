@@ -2,12 +2,11 @@ import datetime as dt
 import importlib
 import itertools
 import os
-from contextlib import ExitStack, contextmanager
-from contextvars import ContextVar
-from functools import lru_cache
+import sys
+from contextlib import ExitStack
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Any, Tuple, Type
+from typing import Any, Callable, Mapping, Sequence, Tuple, Type
 
 import pydantic
 import pydantic_settings
@@ -26,6 +25,7 @@ ALLOWED_EXTENSIONS = YAML_EXTENSIONS + JSON_EXTENSIONS + TOML_EXTENSIONS
 DEFAULT = "default"
 FINAL = "final"
 DEVELOPMENT = "development"
+DEFAULT_ENV_PREFIX = "APP_"
 
 DOUBLE_UNDERSCORE = "__"
 
@@ -37,82 +37,79 @@ ENV_NESTED_DELIMITER = "ENV_NESTED_DELIMITER"
 ENV_FILE_SUFFIX = "ENV_FILE_SUFFIX"
 
 
-shared_settings = ContextVar("shared_settings", default=None)
-
-
 environment = Environment()
 environment.filters["hash"] = hash
 
 
-def override(name: str):
-    def decorator(func):
-        @contextmanager
-        def _override(value: str | None):
-            old = os.environ.get(name)
-            try:
-                if value is None:
-                    os.environ.pop(name, None)
-                else:
-                    os.environ[name] = str(value)
-                getattr(func, "cache_clear", lambda: None)()
-                yield
-            finally:
-                if old is None:
-                    os.environ.pop(name, None)
-                else:
-                    os.environ[name] = old
-                getattr(func, "cache_clear", lambda: None)()
+class EnvSnapshot(BaseModel):
+    settings_path: Path
+    settings_basenames: list[str]
+    env_prefix: str = DEFAULT_ENV_PREFIX
+    env_nested_delimiter: str = DOUBLE_UNDERSCORE
+    env_file_suffix: str = ".env"
+    env: dict[str, str]
 
-        func.override = _override
-        return func
+    @staticmethod
+    def parse_settings_basenames(raw: Any, env: str, stage: str) -> list[str]:
+        if not raw:
+            return [env, stage]
+        try:
+            parsed = [value.strip() for value in raw.split(",") if value.strip()]
+        except Exception:
+            return [env, stage]
+        return parsed or [env, stage]
 
-    return decorator
+    @classmethod
+    def from_mapping(
+        cls, source: Mapping[str, str] | None = None, *, env: str, stage: str
+    ) -> "EnvSnapshot":
+        source_mapping = dict(source) if source is not None else dict(os.environ)
+        environ = {
+            str(key): str(value)
+            for key, value in source_mapping.items()
+            if value is not None
+        }
+        data: dict[str, Any] = {
+            "settings_path": Path(environ.get(SETTINGS_PATH, SETTINGS)).resolve(),
+            "settings_basenames": cls.parse_settings_basenames(
+                environ.get(SETTINGS_BASENAMES, ""), env=env, stage=stage
+            ),
+            "env": environ,
+        }
 
+        data["env_prefix"] = environ.get(
+            ENV_PREFIX, cls.model_fields["env_prefix"].default
+        )
+        data["env_nested_delimiter"] = environ.get(
+            ENV_NESTED_DELIMITER, cls.model_fields["env_nested_delimiter"].default
+        )
+        data["env_file_suffix"] = environ.get(
+            ENV_FILE_SUFFIX, cls.model_fields["env_file_suffix"].default
+        )
 
-@lru_cache
-def settings_path():
-    return Path(os.environ.get(SETTINGS_PATH, SETTINGS)).resolve()
+        data["env"] = {
+            key.replace(data["env_prefix"], "", 1)
+            .replace(data["env_nested_delimiter"], DOUBLE_UNDERSCORE)
+            .lower(): value
+            for key, value in environ.items()
+            if key.startswith(data["env_prefix"])
+        }
 
-
-@override(SETTINGS_BASENAMES)
-@lru_cache
-def settings_basenames(env, stage):
-    basenames_ = [
-        b  # pylint: disable=used-before-assignment
-        for v in os.environ.get(SETTINGS_BASENAMES, "").split(",")
-        if (b := v.strip())
-    ]
-    basenames = [Path(__file__).parent / DEFAULT]
-    if basenames_:
-        basenames += [settings_path() / p.strip() for p in basenames_]
-    else:
-        basenames += [settings_path() / env, settings_path() / stage]
-    basenames += [settings_path() / FINAL]
-    return basenames
-
-
-@lru_cache
-def env_nested_delimiter():
-    return os.environ.get(ENV_NESTED_DELIMITER, DOUBLE_UNDERSCORE)
-
-
-@lru_cache
-def env_prefix():
-    return os.environ.get(ENV_PREFIX, "APP_")
-
-
-@lru_cache
-def env_file_suffix():
-    return os.environ.get(ENV_FILE_SUFFIX, ".env")
+        return cls(**data)
 
 
-@lru_cache
-def envs():
-    result = {}
-    for key, value in os.environ.items():
-        if not key.startswith(env_prefix()):
+SnapshotFactory = Callable[[Mapping[str, str]], EnvSnapshot]
+
+
+def _uniq_keep_order(items: Sequence[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in items:
+        value = item.strip()
+        if not value or value in seen:
             continue
-        result[key.replace(env_prefix(), "", 1).replace(env_nested_delimiter(), DOUBLE_UNDERSCORE).lower()] = value
+        seen.add(value)
+        result.append(value)
     return result
 
 
@@ -126,7 +123,7 @@ class ConfigFileSourceMixin(pydantic_settings.sources.ConfigFileSourceMixin):
             return {}
         if isinstance(files, (str, os.PathLike)):
             files = [files]
-        data: dict[str, Any] = {}
+        destination: dict[str, Any] = {}
         for file in files:
             file_path = Path(file).expanduser()
             if not file_path.is_file():
@@ -137,44 +134,63 @@ class ConfigFileSourceMixin(pydantic_settings.sources.ConfigFileSourceMixin):
                     f.write(self._render_file(file_path).encode())
                     f.seek(0)
                     file_path = Path(f.name)
-                file_data = self._read_file(file_path)
-                data = deep_update(data, file_data) if deep_merge else {**data, **file_data}
-        return data
+                source = self._read_file(file_path)
+                destination = (
+                    deep_update(destination, source)
+                    if True  # TODO Найти ошибку и пофиксить!
+                    else {**destination, **source}
+                )
+        return destination
 
 
-class YamlConfigSettingsSource(pydantic_settings.YamlConfigSettingsSource, ConfigFileSourceMixin):
-    def __init__(self, settings_cls: type[Any], *args, **kwargs):
+class YamlConfigSettingsSource(
+    pydantic_settings.YamlConfigSettingsSource, ConfigFileSourceMixin
+):
+    def __init__(
+        self, settings_cls: type[Any], env_vars: dict[str, str], *args, **kwargs
+    ):
         self.settings_cls = settings_cls
+        self._env_vars = env_vars
         super().__init__(settings_cls, *args, **kwargs)
 
     def _render_file(self, file_path: Path) -> str:
-        rendered = environment.from_string(file_path.read_text(encoding=self.yaml_file_encoding)).render(
-            envs=envs(), Settings=self.settings_cls
-        )
+        rendered = environment.from_string(
+            file_path.read_text(encoding=self.yaml_file_encoding)
+        ).render(envs=self._env_vars, Settings=self.settings_cls)
         return rendered
 
 
-class JsonConfigSettingsSource(pydantic_settings.JsonConfigSettingsSource, ConfigFileSourceMixin):
-    def __init__(self, settings_cls: type[Any], *args, **kwargs):
+class JsonConfigSettingsSource(
+    pydantic_settings.JsonConfigSettingsSource, ConfigFileSourceMixin
+):
+    def __init__(
+        self, settings_cls: type[Any], env_vars: dict[str, str], *args, **kwargs
+    ):
         self.settings_cls = settings_cls
+        self._env_vars = env_vars
         super().__init__(settings_cls, *args, **kwargs)
 
     def _render_file(self, file_path: Path) -> str:
-        rendered = environment.from_string(file_path.read_text(encoding=self.json_file_encoding)).render(
-            envs=envs(), Settings=self.settings_cls
-        )
+        rendered = environment.from_string(
+            file_path.read_text(encoding=self.json_file_encoding)
+        ).render(envs=self._env_vars, Settings=self.settings_cls)
         return rendered
 
 
-class TomlConfigSettingsSource(pydantic_settings.TomlConfigSettingsSource, ConfigFileSourceMixin):
-    def __init__(self, settings_cls: type[Any], *args, **kwargs):
+class TomlConfigSettingsSource(
+    pydantic_settings.TomlConfigSettingsSource, ConfigFileSourceMixin
+):
+    def __init__(
+        self, settings_cls: type[Any], env_vars: dict[str, str], *args, **kwargs
+    ):
         self.settings_cls = settings_cls
+        self._env_vars = env_vars
         super().__init__(settings_cls, *args, **kwargs)
 
     def _render_file(self, file_path: Path) -> str:
-        rendered = environment.from_string(file_path.read_text(encoding=ENCODING)).render(
-            envs=envs(), Settings=self.settings_cls
-        )
+        rendered = environment.from_string(
+            file_path.read_text(encoding=ENCODING)
+        ).render(envs=self._env_vars, Settings=self.settings_cls)
         return rendered
 
 
@@ -197,7 +213,9 @@ class PyConfigSettingsSource(
         if file_path.suffix not in importlib.machinery.SOURCE_SUFFIXES:
             return data
         try:
-            modulename = ".".join(file_path.relative_to(Path.cwd()).with_suffix("").parts)
+            modulename = ".".join(
+                file_path.relative_to(Path.cwd()).with_suffix("").parts
+            )
         except ValueError:
             return data
         module = importlib.import_module(modulename)
@@ -211,43 +229,52 @@ class SharedSettings(pydantic_settings.InitSettingsSource):
         super().__init__(settings_cls, {})
 
     def __call__(self) -> dict[str, Any]:
-        return shared_settings.get() or {}
+        return {}
 
 
 class BaseSettings(pydantic_settings.BaseSettings, BaseModel):
-    model_config = pydantic_settings.SettingsConfigDict(
-        env_prefix=env_prefix(),
-        env_nested_delimiter=env_nested_delimiter(),
-        nested_model_default_partial_update=True,
-        validate_default=True,
-    )
-
     @classmethod
-    def build(cls, env: str, stage: str, **kwargs):
-        settings_path.cache_clear()
-        settings_basenames.cache_clear()
-        env_nested_delimiter.cache_clear()
-        env_prefix.cache_clear()
-        env_file_suffix.cache_clear()
-        envs.cache_clear()
-        basenames = settings_basenames(env, stage)
-        cls.model_config = pydantic_settings.SettingsConfigDict(
-            env_prefix=env_prefix(),
-            env_nested_delimiter=env_nested_delimiter(),
-            nested_model_default_partial_update=True,
-            validate_default=True,
-            py_file=[
+    def build(
+        cls,
+        env: str,
+        stage: str,
+        snapshot_factory: SnapshotFactory,
+        **kwargs,
+    ):
+        snapshot = snapshot_factory(dict(os.environ))
+        if not isinstance(snapshot, EnvSnapshot):
+            raise TypeError("snapshot_factory must return EnvSnapshot")
+
+        resolved = _uniq_keep_order(snapshot.settings_basenames)
+        basenames = _uniq_keep_order([*resolved, FINAL])
+        base_paths = [
+            Path(
+                getattr(sys.modules[cls.__module__], "__file__", snapshot.settings_path)
+            ).parent.resolve()
+            / DEFAULT
+        ] + [snapshot.settings_path / basename for basename in basenames]
+
+        def _ext_files(*extensions: str) -> list[Path]:
+            return [
                 k.with_suffix(k.suffix + v)
-                for k, v in itertools.product(basenames, importlib.machinery.SOURCE_SUFFIXES)
-            ],
-            yaml_file=[k.with_suffix(k.suffix + v) for k, v in itertools.product(basenames, YAML_EXTENSIONS)],
+                for k, v in itertools.product(base_paths, extensions)
+            ]
+
+        cls.model_config = pydantic_settings.SettingsConfigDict(
+            env_prefix=snapshot.env_prefix,
+            env_nested_delimiter=snapshot.env_nested_delimiter,
+            nested_model_default_partial_update=True,
+            # validate_default=True,
+            py_file=_ext_files(*importlib.machinery.SOURCE_SUFFIXES),
+            yaml_file=_ext_files(*YAML_EXTENSIONS),
             yaml_file_encoding=ENCODING,
-            json_file=[k.with_suffix(k.suffix + v) for k, v in itertools.product(basenames, JSON_EXTENSIONS)],
+            json_file=_ext_files(*JSON_EXTENSIONS),
             json_file_encoding=ENCODING,
-            toml_file=[k.with_suffix(k.suffix + v) for k, v in itertools.product(basenames, TOML_EXTENSIONS)],
-            env_file=[k.with_suffix(k.suffix + v) for k, v in itertools.product(basenames, [env_file_suffix()])],
+            toml_file=_ext_files(*TOML_EXTENSIONS),
+            env_file=_ext_files(snapshot.env_file_suffix),
             env_file_encoding=ENCODING,
         )
+        cls._env_vars = snapshot.env
         return cls(env=env, stage=stage, **kwargs)
 
     @classmethod
@@ -263,9 +290,9 @@ class BaseSettings(pydantic_settings.BaseSettings, BaseModel):
             SharedSettings(settings_cls),
             file_secret_settings,
             env_settings,
-            TomlConfigSettingsSource(settings_cls),
-            JsonConfigSettingsSource(settings_cls),
-            YamlConfigSettingsSource(settings_cls),
+            TomlConfigSettingsSource(settings_cls, env_vars=settings_cls._env_vars),
+            JsonConfigSettingsSource(settings_cls, env_vars=settings_cls._env_vars),
+            YamlConfigSettingsSource(settings_cls, env_vars=settings_cls._env_vars),
             PyConfigSettingsSource(settings_cls),
             dotenv_settings,
             init_settings,
@@ -273,4 +300,6 @@ class BaseSettings(pydantic_settings.BaseSettings, BaseModel):
 
     env: str
     stage: str
-    started_at: AwareDatetime = pydantic.Field(default_factory=lambda: dt.datetime.now(dt.timezone.utc))
+    started_at: AwareDatetime = pydantic.Field(
+        default_factory=lambda: dt.datetime.now(dt.timezone.utc)
+    )

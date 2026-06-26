@@ -1,5 +1,5 @@
 import datetime as dt
-from typing import Annotated, Any, Dict, TypeVar
+from typing import Annotated, Any, TypeVar
 
 import pydantic
 
@@ -7,13 +7,13 @@ KeyType = TypeVar("KeyType")
 
 
 def deep_update(
-    mapping: Dict[KeyType, Any], *updating_mappings: Dict[KeyType, Any]
-) -> Dict[KeyType, Any]:
+    destination: dict[KeyType, Any], *sources: dict[KeyType, Any]
+) -> dict[KeyType, Any]:
     # WARNING: This is a vendored implementation from pydantic v1.
     # If upstream merge semantics change in future versions, behavior may diverge.
-    updated_mapping = mapping.copy()
-    for updating_mapping in updating_mappings:
-        for k, v in updating_mapping.items():
+    updated_mapping = destination.copy()
+    for source in sources:
+        for k, v in source.items():
             if (
                 k in updated_mapping
                 and isinstance(updated_mapping[k], dict)

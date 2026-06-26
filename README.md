@@ -20,11 +20,25 @@ pip install 'git+https://<host>/<org>/settings.git@<ref>'
 
 ```python
 from pydantic_base_settings import BaseSettings
+from pydantic_base_settings.base import EnvSnapshot
 
 
 class Settings(BaseSettings):
     debug: bool = False
 
 
-settings = Settings.build(env="dev", stage="local")
+settings = Settings.build(
+    env="dev",
+    stage="local",
+    snapshot_factory=EnvSnapshot.from_mapping,
+)
 ```
+
+## Advanced build options
+
+`BaseSettings.build(...)` also supports:
+
+- `snapshot_factory(environ) -> EnvSnapshot`  
+  for custom environment snapshot construction (including `settings_basenames`).
+
+`snapshot_factory` is required and has no fallback.
