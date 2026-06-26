@@ -7,6 +7,7 @@ name = "pydantic-base-settings"
 version = "0.1.0"
 description = "Base Settings"
 readme = "README.md"
+license = {text = "MIT"}
 requires-python = ">=3.11"
 dependencies = [
   "jinja2",
