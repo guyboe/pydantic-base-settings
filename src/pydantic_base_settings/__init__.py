@@ -1,7 +1,7 @@
 import warnings
 
 from .base import DEFAULT_ENV_PREFIX, DEVELOPMENT, BaseSettings, EnvSnapshot
-from .models import AwareDatetime, BaseModel
+from .models import AnyUrl, AwareDatetime, BaseModel
 
 warnings.warn(
     "pydantic_base_settings uses a vendored deep_update implementation; "
@@ -11,6 +11,7 @@ warnings.warn(
 )
 
 __all__ = [
+    "AnyUrl",
     "AwareDatetime",
     "BaseModel",
     "BaseSettings",

@@ -65,3 +65,14 @@ AwareDatetime = Annotated[
         lambda x: x.isoformat(sep=" "), return_type=str, when_used="json"
     ),
 ]
+
+
+class AnyUrl(pydantic.AnyUrl):
+    @classmethod
+    def coerce(cls, type_: type) -> Any:
+        def inner(value: Any) -> Any:
+            if isinstance(value, str):
+                return pydantic.TypeAdapter(type_).validate_python(value)
+            return value
+
+        return inner

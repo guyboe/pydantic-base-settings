@@ -236,9 +236,11 @@ class BaseSettings(pydantic_settings.BaseSettings, BaseModel):
     @classmethod
     def build(
         cls,
+        *,
         env: str,
         stage: str,
         snapshot_factory: SnapshotFactory,
+        shared_settings_class: type[pydantic_settings.InitSettingsSource] = None,
         **kwargs,
     ):
         snapshot = snapshot_factory(dict(os.environ))
@@ -275,6 +277,7 @@ class BaseSettings(pydantic_settings.BaseSettings, BaseModel):
             env_file_encoding=ENCODING,
         )
         cls._env_vars = snapshot.env
+        cls._shared_settings_class = shared_settings_class
         return cls(env=env, stage=stage, **kwargs)
 
     @classmethod
@@ -287,7 +290,7 @@ class BaseSettings(pydantic_settings.BaseSettings, BaseModel):
         file_secret_settings: pydantic_settings.PydanticBaseSettingsSource,
     ) -> Tuple[pydantic_settings.PydanticBaseSettingsSource, ...]:
         return (
-            SharedSettings(settings_cls),
+            (settings_cls._shared_settings_class or SharedSettings)(settings_cls),
             file_secret_settings,
             env_settings,
             TomlConfigSettingsSource(settings_cls, env_vars=settings_cls._env_vars),
