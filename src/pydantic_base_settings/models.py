@@ -3,6 +3,10 @@ from typing import Annotated, Any, TypeVar
 
 import pydantic
 
+
+MILLIS_THRESHOLD = 1e11
+
+
 KeyType = TypeVar("KeyType")
 
 
@@ -34,7 +38,9 @@ def validate_datetime(value: Any) -> "AwareDatetime":
         return dt.datetime.now(dt.timezone.utc) + value
     if isinstance(value, dt.datetime):
         return fix_timezone(value, dt.timezone.utc)
-    if isinstance(value, int):
+    if isinstance(value, (int, float)):
+        if value >= MILLIS_THRESHOLD:
+            value = value / 1000
         return dt.datetime.fromtimestamp(value, dt.timezone.utc)
     if isinstance(value, str):
         return fix_timezone(
@@ -42,7 +48,7 @@ def validate_datetime(value: Any) -> "AwareDatetime":
             dt.timezone.utc,
         )
     raise TypeError(
-        "Unsupported datetime value type. Expected str, int, datetime, or timedelta."
+        "Unsupported datetime value type. Expected str, int, float, datetime, or timedelta."
     )
 
 
